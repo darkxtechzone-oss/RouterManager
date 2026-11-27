@@ -60,25 +60,16 @@ import kotlinx.coroutines.delay
 }
 
 @Composable fun Login(s: UiState, vm: AppVm) {
-    var host by remember { mutableStateOf(s.config.host) }; var port by remember { mutableStateOf(s.config.port.toString()) }
-    var https by remember { mutableStateOf(s.config.https) }; var user by remember { mutableStateOf(s.config.username) }
-    var pass by remember { mutableStateOf(s.config.password) }; var iface by remember { mutableStateOf(s.config.wifiIface) }
+    var user by remember { mutableStateOf(s.config.username) }; var pass by remember { mutableStateOf(s.config.password) }
     var remember by remember { mutableStateOf(s.remember) }; var show by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().background(BgBrush).statusBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Spacer(Modifier.height(24.dp))
         Text("DARKX TECH", color = Cyan, fontSize = 12.sp, letterSpacing = 4.sp)
         Text("Admin Login", fontSize = 32.sp, fontWeight = FontWeight.Bold)
-        Text("Connect to your router's management API.", color = Muted)
+        Text("Your router is detected automatically on the Wi-Fi you're connected to.", color = Muted)
         GlassCard(Modifier.fillMaxWidth()) {
             val m = Modifier.fillMaxWidth()
-            OutlinedTextField(host, { host = it.trim() }, m, label = { Text("Router IP / hostname") }, singleLine = true)
-            Row(m, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, Modifier.weight(1f), label = { Text("Port") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                Text("HTTPS"); Switch(https, { https = it; if (it && port == "80") port = "443" else if (!it && port == "443") port = "80" })
-            }
-            OutlinedTextField(iface, { iface = it.trim() }, m, label = { Text("Wi-Fi interface (e.g. wlan0)") }, singleLine = true)
             OutlinedTextField(user, { user = it }, m, label = { Text("Username") }, singleLine = true)
             OutlinedTextField(pass, { pass = it }, m, label = { Text("Password") }, singleLine = true,
                 visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
@@ -86,12 +77,11 @@ import kotlinx.coroutines.delay
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(remember, { remember = it }); Text("Remember login (encrypted)") }
             s.error?.let { Text(it, color = Red, fontSize = 13.sp) }
             Spacer(Modifier.height(6.dp))
-            Button({ vm.login(RouterConfig(host, port.toIntOrNull() ?: 0, https, user, pass, iface), remember) }, m.height(50.dp), enabled = !s.loading) {
+            Button({ vm.login(user, pass, remember) }, m.height(50.dp), enabled = !s.loading) {
                 if (s.loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Text("Sign in")
             }
         }
         OutlinedButton({ vm.demo() }, Modifier.fillMaxWidth().height(48.dp)) { Text("Explore in Demo Mode (simulated data)") }
-        if (!https) Text("HTTP traffic is not encrypted. Prefer HTTPS where your router supports it.", color = Amber, fontSize = 12.sp)
     }
 }
 

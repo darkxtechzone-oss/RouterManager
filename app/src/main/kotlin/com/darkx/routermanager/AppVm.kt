@@ -54,15 +54,43 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         it.copy(logs = listOf(LogEntry(SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date()), text, ok)) + it.logs)
     }
 
-    fun login(cfg: RouterConfig, remember: Boolean) {
-        validate(cfg)?.let { e -> ui.update { it.copy(error = e) }; return }
+    private val lan by lazy { http.lanTrusting() }
+
+    private suspend fun identify(gw: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            lan.newCall(Request.Builder().url("http://$gw/").build()).execute().use { r ->
+                Regex("<title>(.*?)</title>", RegexOption.IGNORE_CASE).find(r.body!!.string().take(20000))?.groupValues?.get(1)?.trim()?.take(60)
+            }
+        }.getOrNull()
+    }
+
+    fun login(user: String, pass: String, remember: Boolean) {
+        if (user.isBlank() || pass.isEmpty()) { ui.update { it.copy(error = "Enter username and password") }; return }
         viewModelScope.launch {
             ui.update { it.copy(loading = true, error = null) }
-            runCatching { OpenWrtApi(cfg, http).also { it.login() } }.onSuccess { a ->
-                api = a; store.remember = remember; store.save(cfg, remember)
-                ui.update { it.copy(loggedIn = true, demo = false, loading = false, config = cfg.copy(password = ""), routerName = a.name, caps = a.caps) }
-                log("Signed in to ${cfg.host}"); refresh()
-            }.onFailure { t -> ui.update { it.copy(loading = false, error = friendly(t)) } }
+            val gw = detectGatewayAndBind(getApplication())
+            if (gw == null) { ui.update { it.copy(loading = false, error = "Connect your phone to the router's Wi-Fi first") }; return@launch }
+            var noApi = false; var lastErr: Throwable? = null; var found: OpenWrtApi? = null; var foundCfg: RouterConfig? = null
+            for ((https, port) in listOf(false to 80, true to 443)) {
+                val cfg = RouterConfig(gw, port, https, user.trim(), pass, "wlan0")
+                val a = OpenWrtApi(cfg, lan)
+                try { a.login(); found = a; foundCfg = cfg; break }
+                catch (e: NoApiException) { noApi = true }
+                catch (e: Exception) { lastErr = e; if (e.message == "Wrong username or password") break }
+            }
+            val ok = found; val okCfg = foundCfg
+            if (ok != null && okCfg != null) {
+                api = ok; store.remember = remember; store.save(okCfg, remember)
+                ui.update { it.copy(loggedIn = true, demo = false, loading = false, error = null, config = okCfg.copy(password = ""), routerName = ok.name, caps = ok.caps) }
+                log("Signed in to ${okCfg.host}"); refresh()
+            } else {
+                val msg = when {
+                    lastErr?.message == "Wrong username or password" -> "Wrong username or password"
+                    noApi -> "Router found at $gw${identify(gw)?.let { " ($it)" } ?: ""}, but its firmware has no supported management API yet. Router Manager currently supports OpenWrt routers."
+                    else -> lastErr?.let { friendly(it) } ?: "Could not connect to router"
+                }
+                ui.update { it.copy(loading = false, error = msg) }
+            }
         }
     }
 

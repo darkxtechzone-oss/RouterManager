@@ -1,6 +1,14 @@
 package com.darkx.routermanager
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import java.net.Inet4Address
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.Dispatchers
@@ -66,6 +74,7 @@ class OpenWrtApi(private val cfg: RouterConfig, private val http: OkHttpClient) 
     override val caps = setOf(Cap.LIST, Cap.DISCONNECT, Cap.BLOCK, Cap.WIFI_PASSWORD)
     private var session = "00000000000000000000000000000000"
     private var rid = 1
+    private var ifaces = listOf(cfg.wifiIface)
     private val url get() = "${if (cfg.https) "https" else "http"}://${cfg.host}:${cfg.port}/ubus"
 
     private suspend fun call(obj: String, method: String, params: JSONObject = JSONObject()): JSONObject = withContext(Dispatchers.IO) {
@@ -73,8 +82,8 @@ class OpenWrtApi(private val cfg: RouterConfig, private val http: OkHttpClient) 
             .put("params", JSONArray().put(session).put(obj).put(method).put(params))
         val req = Request.Builder().url(url).post(body.toString().toRequestBody("application/json".toMediaType())).build()
         http.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) error("Router answered HTTP ${r.code}")
-            val j = JSONObject(r.body!!.string())
+            if (!r.isSuccessful) throw NoApiException("HTTP ${r.code}")
+            val j = try { JSONObject(r.body!!.string()) } catch (e: org.json.JSONException) { throw NoApiException("Not a ubus endpoint") }
             if (j.has("error")) error(j.getJSONObject("error").optString("message", "RPC error"))
             val res = j.getJSONArray("result")
             val code = res.getInt(0)
@@ -87,8 +96,15 @@ class OpenWrtApi(private val cfg: RouterConfig, private val http: OkHttpClient) 
     }
 
     override suspend fun login() {
-        val r = call("session", "login", JSONObject().put("username", cfg.username).put("password", cfg.password).put("timeout", 1800))
-        session = r.optString("ubus_rpc_session").ifEmpty { error("Login failed") }
+        val r = try {
+            call("session", "login", JSONObject().put("username", cfg.username).put("password", cfg.password).put("timeout", 1800))
+        } catch (e: IllegalStateException) {
+            if (e.message?.startsWith("Permission denied") == true) error("Wrong username or password") else throw e
+        }
+        session = r.optString("ubus_rpc_session").ifEmpty { error("Wrong username or password") }
+        ifaces = runCatching {
+            val a = call("iwinfo", "devices").getJSONArray("devices"); (0 until a.length()).map { a.getString(it) }
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: ifaces
     }
 
     override suspend fun clients(): List<WifiClient> {
@@ -97,9 +113,11 @@ class OpenWrtApi(private val cfg: RouterConfig, private val http: OkHttpClient) 
                 val p = l.split(" "); if (p.size >= 4) p[1].lowercase() to (p[2] to p[3]) else null
             }.toMap()
         }.getOrDefault(emptyMap())
-        val assoc = call("iwinfo", "assoclist", JSONObject().put("device", cfg.wifiIface)).optJSONArray("results")
-        val online = (0 until (assoc?.length() ?: 0)).map { i ->
-            val o = assoc!!.getJSONObject(i); val mac = o.getString("mac").lowercase(); val l = leases[mac]
+        val rs = ifaces.map { d -> runCatching { call("iwinfo", "assoclist", JSONObject().put("device", d)).optJSONArray("results") } }
+        if (rs.all { it.isFailure }) throw rs.first().exceptionOrNull()!!
+        val objs = rs.flatMap { r -> val a = r.getOrNull(); (0 until (a?.length() ?: 0)).map { a!!.getJSONObject(it) } }
+        val online = objs.map { o ->
+            val mac = o.getString("mac").lowercase(); val l = leases[mac]
             WifiClient(mac, l?.second?.takeIf { it != "*" } ?: "Unknown device", l?.first, o.optInt("signal"),
                 (o.optJSONObject("rx")?.optLong("packets") ?: 0) + (o.optJSONObject("tx")?.optLong("packets") ?: 0), Status.ONLINE)
         }
@@ -117,7 +135,12 @@ class OpenWrtApi(private val cfg: RouterConfig, private val http: OkHttpClient) 
     }
 
     private suspend fun del(mac: String, banMs: Long) {
-        call("hostapd.${cfg.wifiIface}", "del_client", JSONObject().put("addr", mac).put("reason", 5).put("deauth", true).put("ban_time", banMs))
+        var first: Throwable? = null
+        val ok = ifaces.count { d ->
+            runCatching { call("hostapd.$d", "del_client", JSONObject().put("addr", mac).put("reason", 5).put("deauth", true).put("ban_time", banMs)) }
+                .onFailure { if (first == null) first = it }.isSuccess
+        }
+        if (ok == 0) throw first ?: IllegalStateException("No Wi-Fi interface found")
     }
     override suspend fun disconnect(mac: String) = del(mac, 0)
     override suspend fun block(mac: String) = del(mac, 86_400_000) // 24h hostapd ban
@@ -151,4 +174,33 @@ class SecureStore(ctx: Context) {
             .putString("iface", c.wifiIface).apply { if (keepPassword) putString("pass", c.password) else remove("pass") }.apply()
     }
     fun clearAll() = p.edit().clear().apply()
+}
+
+class NoApiException(msg: String) : Exception(msg)
+
+/** Finds the router (default gateway) of the Wi-Fi network the phone is on and routes this app's traffic through it. */
+fun detectGatewayAndBind(ctx: Context): String? {
+    val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    @Suppress("DEPRECATION")
+    for (n in cm.allNetworks) {
+        val caps = cm.getNetworkCapabilities(n) ?: continue
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+        val gw = cm.getLinkProperties(n)?.routes?.firstNotNullOfOrNull { r ->
+            (r.gateway as? Inet4Address)?.takeIf { r.isDefaultRoute && it.isSiteLocalAddress }
+        } ?: continue
+        cm.bindProcessToNetwork(n)
+        return gw.hostAddress
+    }
+    return null
+}
+
+/** Accepts the self-signed certificates routers ship with. Only ever used for the auto-detected private LAN gateway. */
+fun OkHttpClient.lanTrusting(): OkHttpClient {
+    val tm = object : X509TrustManager {
+        override fun checkClientTrusted(c: Array<X509Certificate>, a: String) {}
+        override fun checkServerTrusted(c: Array<X509Certificate>, a: String) {}
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+    val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf<TrustManager>(tm), SecureRandom()) }
+    return newBuilder().sslSocketFactory(ssl.socketFactory, tm).hostnameVerifier { _, _ -> true }.build()
 }

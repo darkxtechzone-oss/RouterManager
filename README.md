@@ -32,3 +32,6 @@ The release APK is signed with the debug key for easy installation; configure yo
 ## GitHub Actions
 `.github/workflows/build.yml` runs on push to `main`, pull requests, and manual dispatch: Gradle validation → Kotlin compile → release APK → upload.
 **Download the APK:** GitHub → **Actions** → select the run → **Artifacts** → `RouterManager-release-apk`.
+
+## Login (automatic)
+The login screen asks only for username and password. The router address is the Wi-Fi default gateway, detected automatically (private LAN addresses only); HTTP (80) and HTTPS (443) are tried, and the router's self-signed certificate is accepted for that LAN gateway only. If the router's firmware is not supported, the app says so instead of pretending to connect.
